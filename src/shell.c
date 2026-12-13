@@ -1,13 +1,14 @@
 /*
- * Mini Unix Shell - Step 2
- * Adds: quote-aware parser ("..." '...' and backslash), history,
- * Ctrl+C handling (shell survives, running command is stopped).
+ * Mini Unix Shell - Step 3
+ * Adds: input/output redirection  <  >  >>
+ * (works for external commands and for built-ins like pwd/history)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -24,14 +25,13 @@ static int history_count = 0;
 
 static void add_history(const char *line)
 {
-    /* strip trailing newline/spaces */
     char *copy = strdup(line);
     size_t len = strlen(copy);
     while (len > 0 && (copy[len - 1] == '\n' || copy[len - 1] == '\r' || copy[len - 1] == ' '))
         copy[--len] = '\0';
     if (len == 0) { free(copy); return; }
 
-    if (history_count == MAX_HISTORY) {          /* drop oldest */
+    if (history_count == MAX_HISTORY) {
         free(history[0]);
         memmove(history, history + 1, (MAX_HISTORY - 1) * sizeof(char *));
         history_count--;
@@ -47,21 +47,29 @@ static void print_history(void)
 
 /* ---------- parser ---------- */
 
+static int is_space(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
 /*
- * Split a line into words, in place.
+ * Split a line into words. Results are written into buf (which must be at
+ * least 2*strlen(line)+2 bytes); args[] points into buf.
  *  - words are separated by spaces/tabs
  *  - "double quotes" and 'single quotes' keep spaces inside one word
  *  - backslash escapes the next character (outside single quotes)
- * Returns the number of words, or -1 if a quote is not closed.
+ *  - unquoted <  >  >>  become operator tokens (is_op[i] = 1), even
+ *    without spaces around them: echo hi>file
+ * Returns the number of tokens, or -1 on an unclosed quote.
  */
-static int parse_line(char *line, char **args)
+static int parse_line(const char *line, char *buf, char **args, int *is_op)
 {
     int n = 0;
-    char *r = line;     /* read pointer  */
-    char *w = line;     /* write pointer */
+    const char *r = line;
+    char *w = buf;
 
     while (*r) {
-        while (*r == ' ' || *r == '\t' || *r == '\n' || *r == '\r')
+        while (is_space(*r))
             r++;
         if (*r == '\0')
             break;
@@ -70,8 +78,23 @@ static int parse_line(char *line, char **args)
             break;
         }
 
-        args[n++] = w;
-        char quote = 0;
+        args[n] = w;
+        is_op[n] = 0;
+
+        if (*r == '<' || *r == '>') {               /* operator token */
+            is_op[n] = 1;
+            *w++ = *r;
+            if (*r == '>' && r[1] == '>') {
+                *w++ = '>';
+                r++;
+            }
+            r++;
+            *w++ = '\0';
+            n++;
+            continue;
+        }
+
+        char quote = 0;                             /* normal word */
         while (*r) {
             if (quote) {
                 if (*r == quote) { quote = 0; r++; }
@@ -80,7 +103,7 @@ static int parse_line(char *line, char **args)
             } else {
                 if (*r == '"' || *r == '\'') { quote = *r; r++; }
                 else if (*r == '\\' && r[1]) { r++; *w++ = *r++; }
-                else if (*r == ' ' || *r == '\t' || *r == '\n' || *r == '\r') break;
+                else if (is_space(*r) || *r == '<' || *r == '>') break;
                 else *w++ = *r++;
             }
         }
@@ -88,58 +111,123 @@ static int parse_line(char *line, char **args)
             fprintf(stderr, "minishell: unclosed quote\n");
             return -1;
         }
-        if (*r) r++;            /* skip the separator */
         *w++ = '\0';
+        n++;
     }
     args[n] = NULL;
     return n;
 }
 
+/* ---------- redirection ---------- */
+
+/*
+ * Walk through the tokens, open the files and dup2() them onto
+ * stdin/stdout. Removes the operator and file name from args.
+ * Returns 0 on success, -1 on error (message already printed).
+ */
+static int apply_redirs(char **args, int *is_op, int *n)
+{
+    int out = 0;
+    for (int i = 0; i < *n; i++) {
+        if (!is_op[i]) {
+            args[out] = args[i];
+            is_op[out] = 0;
+            out++;
+            continue;
+        }
+        const char *op = args[i];
+        if (i + 1 >= *n || is_op[i + 1]) {
+            fprintf(stderr, "minishell: syntax error near '%s'\n", op);
+            return -1;
+        }
+        const char *file = args[++i];
+        int fd, target;
+        if (op[0] == '<') {
+            fd = open(file, O_RDONLY);
+            target = STDIN_FILENO;
+        } else {
+            int flags = O_WRONLY | O_CREAT | (op[1] == '>' ? O_APPEND : O_TRUNC);
+            fd = open(file, flags, 0644);
+            target = STDOUT_FILENO;
+        }
+        if (fd < 0) {
+            fprintf(stderr, "minishell: %s: %s\n", file, strerror(errno));
+            return -1;
+        }
+        dup2(fd, target);
+        close(fd);
+    }
+    args[out] = NULL;
+    *n = out;
+    return 0;
+}
+
 /* ---------- built-ins ---------- */
 
-static int run_builtin(char **args)
+static int is_builtin(const char *name)
+{
+    return strcmp(name, "exit") == 0 || strcmp(name, "cd") == 0 ||
+           strcmp(name, "pwd") == 0  || strcmp(name, "history") == 0 ||
+           strcmp(name, "help") == 0;
+}
+
+static void run_builtin(char **args)
 {
     if (strcmp(args[0], "exit") == 0) {
         exit(0);
-    }
-    if (strcmp(args[0], "cd") == 0) {
+    } else if (strcmp(args[0], "cd") == 0) {
         const char *dir = args[1] ? args[1] : getenv("HOME");
         if (dir == NULL || chdir(dir) != 0)
             fprintf(stderr, "cd: %s: %s\n", dir ? dir : "(no HOME)", strerror(errno));
-        return 1;
-    }
-    if (strcmp(args[0], "pwd") == 0) {
+    } else if (strcmp(args[0], "pwd") == 0) {
         char cwd[PATH_MAX];
         if (getcwd(cwd, sizeof cwd))
             printf("%s\n", cwd);
         else
             perror("pwd");
-        return 1;
-    }
-    if (strcmp(args[0], "history") == 0) {
+    } else if (strcmp(args[0], "history") == 0) {
         print_history();
-        return 1;
-    }
-    if (strcmp(args[0], "help") == 0) {
+    } else if (strcmp(args[0], "help") == 0) {
         printf("Mini shell built-ins: cd [dir], pwd, history, help, exit\n"
-               "Quotes are supported: echo \"hello   world\"\n"
+               "Quotes: echo \"hello   world\"\n"
+               "Redirection: cmd > file, cmd >> file, cmd < file\n"
                "Ctrl+C stops the running command, Ctrl+D exits the shell.\n");
-        return 1;
     }
-    return 0;
 }
 
-/* ---------- running commands ---------- */
-
-static void run_external(char **args)
+/* Run a built-in with redirection applied, then restore stdin/stdout. */
+static void run_builtin_redirected(char **args, int *is_op, int n)
 {
+    fflush(stdout);
+    int saved_in = dup(STDIN_FILENO);
+    int saved_out = dup(STDOUT_FILENO);
+
+    if (apply_redirs(args, is_op, &n) == 0 && args[0] != NULL)
+        run_builtin(args);
+
+    fflush(stdout);
+    dup2(saved_in, STDIN_FILENO);
+    dup2(saved_out, STDOUT_FILENO);
+    close(saved_in);
+    close(saved_out);
+}
+
+/* ---------- running external commands ---------- */
+
+static void run_external(char **args, int *is_op, int n)
+{
+    fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) {
         perror("fork");
         return;
     }
     if (pid == 0) {                         /* child */
-        signal(SIGINT, SIG_DFL);            /* Ctrl+C must kill the child */
+        signal(SIGINT, SIG_DFL);
+        if (apply_redirs(args, is_op, &n) < 0)
+            _exit(1);
+        if (args[0] == NULL)                /* only redirections, e.g. "> file" */
+            _exit(0);
         execvp(args[0], args);
         fprintf(stderr, "%s: command not found\n", args[0]);
         _exit(127);
@@ -156,7 +244,6 @@ static void run_external(char **args)
 static void on_sigint(int sig)
 {
     (void)sig;
-    /* Only print a newline; the main loop shows a fresh prompt. */
     write(STDOUT_FILENO, "\n", 1);
 }
 
@@ -166,7 +253,7 @@ static void setup_signals(void)
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_sigint;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;                        /* no SA_RESTART: getline gets EINTR */
+    sa.sa_flags = 0;
     sigaction(SIGINT, &sa, NULL);
 }
 
@@ -177,6 +264,7 @@ int main(void)
     char *line = NULL;
     size_t cap = 0;
     char *args[MAX_ARGS];
+    int is_op[MAX_ARGS];
 
     setup_signals();
 
@@ -199,11 +287,15 @@ int main(void)
 
         add_history(line);
 
-        int n = parse_line(line, args);
-        if (n <= 0)
-            continue;                       /* empty line or parse error */
-        if (!run_builtin(args))
-            run_external(args);
+        char *buf = malloc(2 * strlen(line) + 2);
+        int n = parse_line(line, buf, args, is_op);
+        if (n > 0) {
+            if (!is_op[0] && is_builtin(args[0]))
+                run_builtin_redirected(args, is_op, n);
+            else
+                run_external(args, is_op, n);
+        }
+        free(buf);
     }
     free(line);
     for (int i = 0; i < history_count; i++)
