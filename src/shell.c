@@ -1,7 +1,6 @@
 /*
- * Mini Unix Shell - Step 3
- * Adds: input/output redirection  <  >  >>
- * (works for external commands and for built-ins like pwd/history)
+ * Mini Unix Shell - Step 4
+ * Adds: pipes  cmd1 | cmd2 | cmd3  (together with redirection)
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -58,7 +57,7 @@ static int is_space(char c)
  *  - words are separated by spaces/tabs
  *  - "double quotes" and 'single quotes' keep spaces inside one word
  *  - backslash escapes the next character (outside single quotes)
- *  - unquoted <  >  >>  become operator tokens (is_op[i] = 1), even
+ *  - unquoted <  >  >>  |  become operator tokens (is_op[i] = 1), even
  *    without spaces around them: echo hi>file
  * Returns the number of tokens, or -1 on an unclosed quote.
  */
@@ -81,7 +80,7 @@ static int parse_line(const char *line, char *buf, char **args, int *is_op)
         args[n] = w;
         is_op[n] = 0;
 
-        if (*r == '<' || *r == '>') {               /* operator token */
+        if (*r == '<' || *r == '>' || *r == '|') {  /* operator token */
             is_op[n] = 1;
             *w++ = *r;
             if (*r == '>' && r[1] == '>') {
@@ -103,7 +102,7 @@ static int parse_line(const char *line, char *buf, char **args, int *is_op)
             } else {
                 if (*r == '"' || *r == '\'') { quote = *r; r++; }
                 else if (*r == '\\' && r[1]) { r++; *w++ = *r++; }
-                else if (is_space(*r) || *r == '<' || *r == '>') break;
+                else if (is_space(*r) || *r == '<' || *r == '>' || *r == '|') break;
                 else *w++ = *r++;
             }
         }
@@ -191,6 +190,7 @@ static void run_builtin(char **args)
         printf("Mini shell built-ins: cd [dir], pwd, history, help, exit\n"
                "Quotes: echo \"hello   world\"\n"
                "Redirection: cmd > file, cmd >> file, cmd < file\n"
+               "Pipes: cmd1 | cmd2 | cmd3\n"
                "Ctrl+C stops the running command, Ctrl+D exits the shell.\n");
     }
 }
@@ -237,6 +237,120 @@ static void run_external(char **args, int *is_op, int n)
         ;
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT)
         printf("\n");
+}
+
+/* ---------- pipelines ---------- */
+
+#define MAX_CMDS (MAX_ARGS / 2 + 1)
+
+/*
+ * Run  cmd1 | cmd2 | ... | cmdN.
+ * seg_start[k] / seg_len[k] say where command k lives in args[] / is_op[].
+ * Every command runs in its own child process; pipes connect the
+ * stdout of one child to the stdin of the next. Redirections (< >) are
+ * applied after the pipes, so they win over them.
+ */
+static void run_pipeline(char **args, int *is_op, int *seg_start, int *seg_len, int ncmds)
+{
+    int fds[MAX_CMDS][2];
+    pid_t pids[MAX_CMDS];
+
+    fflush(stdout);
+    for (int k = 0; k < ncmds - 1; k++) {
+        if (pipe(fds[k]) < 0) {
+            perror("pipe");
+            for (int j = 0; j < k; j++) { close(fds[j][0]); close(fds[j][1]); }
+            return;
+        }
+    }
+
+    int started = 0;
+    for (int k = 0; k < ncmds; k++) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            perror("fork");
+            break;
+        }
+        if (pid == 0) {                                   /* child k */
+            signal(SIGINT, SIG_DFL);
+            if (k > 0)
+                dup2(fds[k - 1][0], STDIN_FILENO);
+            if (k < ncmds - 1)
+                dup2(fds[k][1], STDOUT_FILENO);
+            for (int j = 0; j < ncmds - 1; j++) {         /* close every pipe end */
+                close(fds[j][0]);
+                close(fds[j][1]);
+            }
+
+            char **cargs = args + seg_start[k];
+            int *cop = is_op + seg_start[k];
+            int cn = seg_len[k];
+            if (apply_redirs(cargs, cop, &cn) < 0)
+                _exit(1);
+            if (cargs[0] == NULL)
+                _exit(0);
+            if (is_builtin(cargs[0])) {
+                run_builtin(cargs);
+                fflush(stdout);
+                _exit(0);
+            }
+            execvp(cargs[0], cargs);
+            fprintf(stderr, "%s: command not found\n", cargs[0]);
+            _exit(127);
+        }
+        pids[started++] = pid;
+    }
+
+    for (int j = 0; j < ncmds - 1; j++) {                 /* parent: close all ends */
+        close(fds[j][0]);
+        close(fds[j][1]);
+    }
+
+    int status = 0;
+    for (int k = 0; k < started; k++) {
+        while (waitpid(pids[k], &status, 0) < 0 && errno == EINTR)
+            ;
+    }
+    if (WIFSIGNALED(status) && WTERMSIG(status) == SIGINT)
+        printf("\n");
+}
+
+/*
+ * Split the token list at '|' tokens and run it.
+ * Returns 1 if the line contained a pipe (and was handled), 0 if not.
+ */
+static int try_pipeline(char **args, int *is_op, int n)
+{
+    int has_pipe = 0;
+    for (int i = 0; i < n; i++)
+        if (is_op[i] && args[i][0] == '|')
+            has_pipe = 1;
+    if (!has_pipe)
+        return 0;
+
+    int seg_start[MAX_CMDS], seg_len[MAX_CMDS];
+    int ncmds = 0, start = 0;
+
+    for (int i = 0; i <= n; i++) {
+        if (i == n || (is_op[i] && args[i][0] == '|')) {
+            if (i == start) {                             /* empty command */
+                fprintf(stderr, "minishell: syntax error near '|'\n");
+                return 1;
+            }
+            if (ncmds >= MAX_CMDS) {
+                fprintf(stderr, "minishell: too many commands in pipeline\n");
+                return 1;
+            }
+            seg_start[ncmds] = start;
+            seg_len[ncmds] = i - start;
+            ncmds++;
+            if (i < n)
+                args[i] = NULL;                           /* terminate this command */
+            start = i + 1;
+        }
+    }
+    run_pipeline(args, is_op, seg_start, seg_len, ncmds);
+    return 1;
 }
 
 /* ---------- signals ---------- */
@@ -290,7 +404,9 @@ int main(void)
         char *buf = malloc(2 * strlen(line) + 2);
         int n = parse_line(line, buf, args, is_op);
         if (n > 0) {
-            if (!is_op[0] && is_builtin(args[0]))
+            if (try_pipeline(args, is_op, n))
+                ;                           /* pipeline handled */
+            else if (!is_op[0] && is_builtin(args[0]))
                 run_builtin_redirected(args, is_op, n);
             else
                 run_external(args, is_op, n);
